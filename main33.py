@@ -1,0 +1,121 @@
+#### @Chao Huang(huangchao09@zju.edu.cn).
+# main file to train an independent model or a shared model with the tasks in round robin fashion.
+# CUDA_VISIBLE_DEVICES=3 python train_model_no_adapters.py --trainMode 'independent' --out_tag '20190213' --tasks 'Task02_Heart'
+# CUDA_VISIBLE_DEVICES=2 python train_model_no_adapters.py --trainMode 'shared' --out_tag '20190213' --tasks Task02_Heart' 'Task03_Liver' 'Task04_Hippocampus' 'Task05_Prostate' 'Task07_Pancreas'
+
+import os
+import time
+import argparse
+import json
+
+import numpy as np
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import torch.nn.functional as F
+import torch.backends.cudnn as cudnn
+
+from ccToolkits.MySummaryWriter import MySummaryWriter
+from ccToolkits import logger
+
+import config
+import tinies
+import train
+import train_pd_alter
+import train_pd
+from models import u2net3d
+
+import PD_model as PD
+
+
+parser = argparse.ArgumentParser(description='u2net')
+parser.add_argument('--tasks', default='PD_prognosis', nargs='+', help='Task(s) to be trained') # e.g. python try1try.py --dataset 'a' 'b' 'c'
+parser.add_argument('--trainMode', default='independent', type=str, help='Task adaptation mode') # independent, shared, universal. shared: used to train a unet3d model w/o adapters for all tasks
+#parser.add_argument('--module', default='adapter', type=str, help='specific module type: series_adapter, parallel_adapter, separable_adapter')
+parser.add_argument('--ckp', default='', type=str, help='dir to load ckp for transfer learning')
+parser.add_argument('--resume_ckp', default='', type=str, help='dir to load ckp for evaluation or training')#
+parser.add_argument('--resume_epoch', default=0, type=int, help='epoch of resume_ckp')
+parser.add_argument('--fold', default=0, type=int, help='fold index of fold splits')#2.折次
+parser.add_argument('--model', help='model name', default='resnet50_3d')#1.模型
+# parser.add_argument('--loss', default='dice_loss', nargs='+', help='loss funcs: i.e. dice, ce, lovasz, focal') # e.g. python try1try.py --loss 'a' 'b' 'c'
+parser.add_argument('--out_tag', default='', type=str, help='output dir tag')
+parser.add_argument('--base_outChans', default=2, type=int, help='base_outChans')
+parser.add_argument('--predict', action='store_true', help="Run prediction")
+parser.add_argument('--test_flag', default=0, type=int, help='to_test')#3.是否测试
+parser.add_argument('--method', default='class',type=str,help='class or regression or all')#4.全连接层区别（分类/回归/分类+回归）
+args = parser.parse_args()
+
+CUDA_VISIBLE_DEVICES=0#,1,2,3
+os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+
+tinies.sureDir(config.prepData_dir)
+
+if config.use_gpu and torch.cuda.is_available():
+    config.use_gpu = True
+else:
+    config.use_gpu = False
+
+#config.trainMode = args.trainMode
+#### config tasks
+if type(args.tasks) is str:
+    args.tasks = [args.tasks]
+#args.tasks = sorted(args.tasks) # essential
+for task in args.tasks:
+     config.config_tasks[task] = config.set_config_task(args.trainMode, task, config.base_dir)
+
+if args.out_tag:
+    args.out_tag = '_' + args.out_tag
+
+#### Prepare datasets
+with open(os.path.join(os.path.dirname(os.getcwd()), 'fold_splits.json'), mode='r') as f:
+    tasks_archive = json.load(f) # dict: {'Task02_Heart'/...}{'fold index'}{'train'/'val'}
+
+# seed
+np.random.seed(1993)
+
+
+for task in args.tasks:
+    ### model settings
+    # a = torch.ones((1,2,3,3,3))
+    # va = torch.randn(5)
+    # va1 = (va>0)+0
+    # va2 = va1.mul(va)
+    # b = -torch.sigmoid(a)
+    config.patch_size = config.patch_sizes[task]
+    config.patch_weights = tinies.calPatchWeights(config.patch_size)
+    config.batch_size = config.batch_sizes[task]
+    config.num_pool_per_axis = config.nums_pool_per_axis[task]
+    config.base_outChans = config.base_outChanss[task]
+    config.val_epoch = config.val_epochs[task]
+
+    config.out_dir = os.path.join(config.out_dir, '{}_{}_fold{}'.format(task,args.model, args.fold))
+    tinies.sureDir(config.out_dir)
+    config.eval_out_dir = os.path.join(config.out_dir, "eval_out")#评估
+    tinies.newdir(config.eval_out_dir)
+
+    config.log_dir = os.path.join(config.out_dir, 'train_log')#训练日志
+    config.writer = MySummaryWriter(log_dir=config.log_dir) # this will create log_dir
+    logger.set_logger_dir(os.path.join(config.log_dir, 'logger'), action="b") # 'b' reuse log_dir and backup log.log
+    logger.info('--------------------------------Training for {}: {}--------------------------------'.format(args.trainMode, task)) # ??print for each task?
+
+    # instantialize model
+    inChans_list = [config.config_tasks[task].num_modality] # input num_modality,值为1
+    num_class_list = [config.config_tasks[task].num_class]#值为2
+    print('inChans_list')
+
+    #model=PD.resnet50_3d()
+    model_fucntion=getattr(PD, args.model)
+    model=model_fucntion()
+
+    torch.manual_seed(1)
+    model.apply(train.weights_init)
+    # if args.resume_ckp != '':
+    #     logger.info('==> Resuming from checkpoint: {}'.format(args.ckp))
+    #     checkpoint = torch.load(args.resume_ckp)
+    #     model = checkpoint['model']
+    #train.inference(args, tasks_archive, model)
+    #train.train(args, tasks_archive, model)
+    train_pd.train(args,tasks_archive,model)
+
+config.writer.close # close tensorboardX summarywriter
